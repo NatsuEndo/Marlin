@@ -24,9 +24,9 @@
 #include "../inc/MarlinConfig.h"
 
 #if ((!HAS_ADC_BUTTONS && IS_NEWPANEL) || BUTTONS_EXIST(EN1, EN2)) && !IS_TFTGLCD_PANEL
-  #define HAS_ENCODER_WHEEL 1
+  #define HAS_MARLINUI_ENCODER 1
 #endif
-#if HAS_ENCODER_WHEEL || ANY_BUTTON(ENC, BACK, UP, DWN, LFT, RT)
+#if (HAS_MARLINUI_ENCODER || ANY_BUTTON(ENC, BACK, UP, DOWN, LEFT, RIGHT)) && DISABLED(TOUCH_UI_FTDI_EVE)
   #define HAS_DIGITAL_BUTTONS 1
 #endif
 #if !HAS_ADC_BUTTONS && (IS_RRW_KEYPAD || (HAS_WIRED_LCD && !IS_NEWPANEL))
@@ -38,15 +38,7 @@
   #define HAS_SLOW_BUTTONS 1
 #endif
 
-#if HAS_ENCODER_WHEEL
-  #define ENCODER_PHASE_0 0
-  #define ENCODER_PHASE_1 2
-  #define ENCODER_PHASE_2 3
-  #define ENCODER_PHASE_3 1
-#endif
-
-#if EITHER(HAS_DIGITAL_BUTTONS, DWIN_CREALITY_LCD)
-
+#if ANY(HAS_DIGITAL_BUTTONS, HAS_DWIN_E3V2)
   // Wheel spin pins where BA is 00, 10, 11, 01 (1 bit always changes)
   #define BLEN_A 0
   #define BLEN_B 1
@@ -62,9 +54,7 @@
   #endif
 
   #if ENABLED(LCD_I2C_VIKI)
-
     #include <LiquidTWI2.h>
-
     #define B_I2C_BTN_OFFSET 3 // (the first three bit positions reserved for EN_A, EN_B, EN_C)
 
     // button and encoder bit positions within 'buttons'
@@ -84,21 +74,15 @@
     // I2C buttons take too long to read inside an interrupt context and so we read them during lcd_update
 
   #elif ENABLED(LCD_I2C_PANELOLU2)
-
     #if !BUTTON_EXISTS(ENC) // Use I2C if not directly connected to a pin
-
       #define B_I2C_BTN_OFFSET 3 // (the first three bit positions reserved for EN_A, EN_B, EN_C)
 
       #define B_MI (PANELOLU2_ENCODER_C << B_I2C_BTN_OFFSET) // requires LiquidTWI2 library v1.2.3 or later
 
       #define BUTTON_CLICK() (buttons & B_MI)
-
     #endif
-
   #endif
-
 #else
-
   #undef BUTTON_EXISTS
   #define BUTTON_EXISTS(...) false
 
@@ -120,9 +104,10 @@
   #define B_ST _BV(BL_ST)
 
   #ifndef BUTTON_CLICK
-    #define BUTTON_CLICK() (buttons & (B_MI|B_ST))
+    #if EN_C
+      #define BUTTON_CLICK() (buttons & (B_MI|B_ST))
+    #endif
   #endif
-
 #endif
 
 #if IS_RRW_KEYPAD
@@ -164,7 +149,7 @@
 #ifndef EN_C
   #define EN_C 0
 #endif
-#if BUTTON_EXISTS(BACK) || EITHER(HAS_TOUCH_BUTTONS, IS_TFTGLCD_PANEL)
+#if BUTTON_EXISTS(BACK) || ANY(HAS_TOUCH_BUTTONS, IS_TFTGLCD_PANEL)
   #define BLEN_D 3
   #define EN_D _BV(BLEN_D)
 #else
@@ -198,20 +183,20 @@
 #else
   #define _BUTTON_PRESSED_UP false
 #endif
-#if BUTTON_EXISTS(DWN)
-  #define _BUTTON_PRESSED_DWN _BUTTON_PRESSED(DWN)
+#if BUTTON_EXISTS(DOWN)
+  #define _BUTTON_PRESSED_DOWN _BUTTON_PRESSED(DOWN)
 #else
-  #define _BUTTON_PRESSED_DWN false
+  #define _BUTTON_PRESSED_DOWN false
 #endif
-#if BUTTON_EXISTS(LFT)
-  #define _BUTTON_PRESSED_LFT _BUTTON_PRESSED(LFT)
+#if BUTTON_EXISTS(LEFT)
+  #define _BUTTON_PRESSED_LEFT _BUTTON_PRESSED(LEFT)
 #else
-  #define _BUTTON_PRESSED_LFT false
+  #define _BUTTON_PRESSED_LEFT false
 #endif
-#if BUTTON_EXISTS(RT)
-  #define _BUTTON_PRESSED_RT _BUTTON_PRESSED(RT)
+#if BUTTON_EXISTS(RIGHT)
+  #define _BUTTON_PRESSED_RIGHT _BUTTON_PRESSED(RIGHT)
 #else
-  #define _BUTTON_PRESSED_RT false
+  #define _BUTTON_PRESSED_RIGHT false
 #endif
 #if BUTTON_EXISTS(BACK)
   #define _BUTTON_PRESSED_BACK _BUTTON_PRESSED(BACK)
@@ -231,4 +216,57 @@
   #define LCD_BACK_CLICKED() (buttons & EN_D)
 #else
   #define LCD_BACK_CLICKED() false
+#endif
+
+//
+// Button repeat timing for directional buttons, keypads, and touch areas
+//
+#if ANY(HAS_TOUCH_BUTTONS, IS_RRW_KEYPAD) || ANY_BUTTON(UP, DOWN, LEFT, RIGHT)
+  #define HAS_BUTTON_REPEAT 1
+#endif
+
+#if HAS_BUTTON_REPEAT
+
+  #ifndef BUTTON_DEBOUNCE_MS
+    #define BUTTON_DEBOUNCE_MS       20 // (ms) Hold time before the first action
+  #endif
+  #ifndef BUTTON_REPEAT_PRE_DELAY
+    #define BUTTON_REPEAT_PRE_DELAY 500 // (ms) Hold time after the first action before repeating
+  #endif
+  #ifndef BUTTON_DELAY_EDIT
+    #define BUTTON_DELAY_EDIT        50 // (ms) Repeat interval for edit screens
+  #endif
+  #ifndef BUTTON_DELAY_MENU
+    #define BUTTON_DELAY_MENU       250 // (ms) Repeat interval for menus
+  #endif
+
+  /**
+   * Timing for one held button, key, or touch area:
+   *  - The first action comes once the key has been held for the debounce time.
+   *    Keys that are already debounced (e.g., ADC keypad) can use 0.
+   *  - The second action comes BUTTON_REPEAT_PRE_DELAY after the first.
+   *  - After that an action comes every 'interval' ms until the key is released.
+   *    With an interval of 0 the key acts only once per press.
+   * A different key starts over with the debounce.
+   */
+  class ButtonRepeat {
+    private:
+      uint8_t key = 0, hits = 0;
+      TTimeout24<uint16_t> timer;
+    public:
+      // Call often with the key held now (0 for none).
+      // Return 1 for the first action, 2 for a repeat, or 0 for no action.
+      uint8_t poll(const uint8_t k, const uint16_t interval, const millis_t now=millis(), const uint8_t debounce=BUTTON_DEBOUNCE_MS) {
+        const uint16_t ms = uint16_t(now);
+        if (k != key) {                     // A new key or a release
+          key = k; hits = 0;
+          timer.start(debounce, ms);
+        }
+        if (!k || timer.pending(ms) || (hits && !interval)) return 0;
+        timer.start(hits ? interval : BUTTON_REPEAT_PRE_DELAY, ms);
+        if (hits < 2) hits++;
+        return hits;
+      }
+  };
+
 #endif
