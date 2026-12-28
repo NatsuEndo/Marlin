@@ -34,29 +34,36 @@
 
 #include "../module/temperature.h"
 #include "../module/motion.h"
+#include "../module/planner.h"
 #include "../lcd/marlinui.h"
 
-extern HotendIdleProtection hotend_idle;
+HotendIdleProtection hotend_idle;
 
-millis_t HotendIdleProtection::next_protect_ms = 0;
+MTimeout24 HotendIdleProtection::protect_timer; // Disabled until a hotend is hot and idle
+hotend_idle_settings_t HotendIdleProtection::cfg; // Initialized by settings.load
 
 void HotendIdleProtection::check_hotends(const millis_t &ms) {
+  const bool busy = (TERN0(HAS_RESUME_CONTINUE, marlin.wait_for_user) || planner.has_blocks_queued());
   bool do_prot = false;
-  HOTEND_LOOP() {
-    if (thermalManager.degHotend(e) >= HOTEND_IDLE_MIN_TRIGGER) {
-      do_prot = true; break;
+  if (!busy && cfg.timeout != 0) {
+    HOTEND_LOOP() {
+      if (thermalManager.degHotend(e) >= cfg.trigger) {
+        do_prot = true; break;
+      }
     }
   }
-  if (bool(next_protect_ms) != do_prot)
-    next_protect_ms = do_prot ? ms + hp_interval : 0;
+  if (!do_prot)
+    protect_timer.cancel();                       // No hotends are hot so cancel timeout
+  else if (!protect_timer.enabled())              // Timeout is possible?
+    protect_timer.start(SEC_TO_MS(cfg.timeout), ms); // Start timeout if not already set
 }
 
 void HotendIdleProtection::check_e_motion(const millis_t &ms) {
   static float old_e_position = 0;
-  if (old_e_position != current_position.e) {
-    old_e_position = current_position.e;          // Track filament motion
-    if (next_protect_ms)                          // If some heater is on then...
-      next_protect_ms = ms + hp_interval;         // ...delay the timeout till later
+  if (old_e_position != motion.position.e) {
+    old_e_position = motion.position.e;             // Track filament motion
+    if (protect_timer.enabled())                    // If some heater is on then...
+      protect_timer.start(SEC_TO_MS(cfg.timeout), ms); // ...delay the timeout till later
   }
 }
 
@@ -67,22 +74,22 @@ void HotendIdleProtection::check() {
   check_e_motion(ms);                             // Motion will protect them
 
   // Hot and not moving for too long...
-  if (next_protect_ms && ELAPSED(ms, next_protect_ms))
+  if (protect_timer.expiring(ms))
     timed_out();
 }
 
 // Lower (but don't raise) hotend / bed temperatures
 void HotendIdleProtection::timed_out() {
-  next_protect_ms = 0;
+  protect_timer.cancel();
   SERIAL_ECHOLNPGM("Hotend Idle Timeout");
-  LCD_MESSAGEPGM(MSG_HOTEND_IDLE_TIMEOUT);
+  LCD_MESSAGE(MSG_HOTEND_IDLE_TIMEOUT);
   HOTEND_LOOP() {
-    if ((HOTEND_IDLE_NOZZLE_TARGET) < thermalManager.degTargetHotend(e))
-      thermalManager.setTargetHotend(HOTEND_IDLE_NOZZLE_TARGET, e);
+    if (cfg.nozzle_target < thermalManager.degTargetHotend(e))
+      thermalManager.setTargetHotend(cfg.nozzle_target, e);
   }
   #if HAS_HEATED_BED
-    if ((HOTEND_IDLE_BED_TARGET) < thermalManager.degTargetBed())
-      thermalManager.setTargetBed(HOTEND_IDLE_BED_TARGET);
+    if (cfg.bed_target < thermalManager.degTargetBed())
+      thermalManager.setTargetBed(cfg.bed_target);
   #endif
 }
 

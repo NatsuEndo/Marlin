@@ -24,32 +24,32 @@
 #include "../inc/MarlinConfig.h"
 
 #define BINARY_STREAM_COMPRESSION
-
 #if ENABLED(BINARY_STREAM_COMPRESSION)
   #include "../libs/heatshrink/heatshrink_decoder.h"
+  // STM32 (and others?) require a word-aligned buffer for SD card transfers via DMA
+  static __attribute__((aligned(sizeof(size_t)))) uint8_t decode_buffer[512] = {};
+  static heatshrink_decoder hsd;
 #endif
 
-inline bool bs_serial_data_available(const uint8_t index) {
+inline bool bs_serial_data_available(const serial_index_t index) {
   return SERIAL_IMPL.available(index);
 }
 
-inline int bs_read_serial(const uint8_t index) {
+inline int bs_read_serial(const serial_index_t index) {
   return SERIAL_IMPL.read(index);
 }
 
-#if ENABLED(BINARY_STREAM_COMPRESSION)
-  static heatshrink_decoder hsd;
-  static uint8_t decode_buffer[512] = {};
-#endif
-
 class SDFileTransferProtocol  {
+public:
+  static const uint16_t VERSION_MAJOR = 0, VERSION_MINOR = 1, VERSION_PATCH = 0, TIMEOUT = 10000, IDLE_PERIOD = 1000;
+
 private:
   struct Packet {
     struct [[gnu::packed]] Open {
-      static bool validate(char* buffer, size_t length) {
+      static bool validate(char *buffer, size_t length) {
         return (length > sizeof(Open) && buffer[length - 1] == '\0');
       }
-      static Open& decode(char* buffer) {
+      static Open& decode(char *buffer) {
         data = &buffer[2];
         return *reinterpret_cast<Open*>(buffer);
       }
@@ -62,8 +62,9 @@ private:
     };
   };
 
-  static bool file_open(char* filename) {
+  static bool file_open(char *filename) {
     if (!dummy_transfer) {
+      was_mounted = card.isMounted();   // Leave the media as it was when the transfer ends
       card.mount();
       card.openFileWrite(filename);
       if (!card.isFileOpen()) return false;
@@ -74,7 +75,7 @@ private:
     return true;
   }
 
-  static bool file_write(char* buffer, const size_t length) {
+  static bool file_write(char *buffer, const size_t length) {
     #if ENABLED(BINARY_STREAM_COMPRESSION)
       if (compression) {
         size_t total_processed = 0, processed_count = 0;
@@ -111,7 +112,7 @@ private:
         }
       #endif
       card.closefile();
-      card.release();
+      if (!was_mounted) card.release();
     }
     TERN_(BINARY_STREAM_COMPRESSION, heatshrink_decoder_finish(&hsd));
     transfer_active = false;
@@ -122,7 +123,7 @@ private:
     if (!dummy_transfer) {
       card.closefile();
       card.removeFile(card.filename);
-      card.release();
+      if (!was_mounted) card.release();
       TERN_(BINARY_STREAM_COMPRESSION, heatshrink_decoder_finish(&hsd));
     }
     transfer_active = false;
@@ -131,29 +132,31 @@ private:
 
   enum class FileTransfer : uint8_t { QUERY, OPEN, CLOSE, WRITE, ABORT };
 
-  static size_t data_waiting, transfer_timeout, idle_timeout;
-  static bool transfer_active, dummy_transfer, compression;
+  static size_t data_waiting, idle_timeout;
+  static TDelay<TIMEOUT> transfer_timeout;
+  static bool transfer_active, dummy_transfer, compression, was_mounted;
 
 public:
 
   static void idle() {
     // If a transfer is interrupted and a file is left open, abort it after TIMEOUT ms
-    const millis_t ms = millis();
-    if (transfer_active && ELAPSED(ms, idle_timeout)) {
-      idle_timeout = ms + IDLE_PERIOD;
-      if (ELAPSED(ms, transfer_timeout)) transfer_abort();
+    static TDelay<IDLE_PERIOD> idle_timeout;
+    const uint16_t ms = millis16();
+    if (transfer_active && idle_timeout.elapsed(ms)) {
+      idle_timeout.prime(ms);
+      if (transfer_timeout.elapsed(ms)) transfer_abort();
     }
   }
 
-  static void process(uint8_t packet_type, char* buffer, const uint16_t length) {
-    transfer_timeout = millis() + TIMEOUT;
+  static void process(uint8_t packet_type, char *buffer, const uint16_t length) {
+    transfer_timeout.prime();
     switch (static_cast<FileTransfer>(packet_type)) {
       case FileTransfer::QUERY:
-        SERIAL_ECHOPAIR("PFT:version:", VERSION_MAJOR, ".", VERSION_MINOR, ".", VERSION_PATCH);
+        SERIAL_ECHO(F("PFT:version:"), VERSION_MAJOR, C('.'), VERSION_MINOR, C('.'), VERSION_PATCH);
         #if ENABLED(BINARY_STREAM_COMPRESSION)
-          SERIAL_ECHOLNPAIR(":compresion:heatshrink,", HEATSHRINK_STATIC_WINDOW_BITS, ",", HEATSHRINK_STATIC_LOOKAHEAD_BITS);
+          SERIAL_ECHOLN(F(":compression:heatshrink,"), HEATSHRINK_STATIC_WINDOW_BITS, C(','), HEATSHRINK_STATIC_LOOKAHEAD_BITS);
         #else
-          SERIAL_ECHOLNPGM(":compresion:none");
+          SERIAL_ECHOLNPGM(":compression:none");
         #endif
         break;
       case FileTransfer::OPEN:
@@ -196,8 +199,6 @@ public:
         break;
     }
   }
-
-  static const uint16_t VERSION_MAJOR = 0, VERSION_MINOR = 1, VERSION_PATCH = 0, TIMEOUT = 10000, IDLE_PERIOD = 1000;
 };
 
 class BinaryStream {
@@ -209,10 +210,12 @@ public:
   enum class StreamState : uint8_t { PACKET_RESET, PACKET_WAIT, PACKET_HEADER, PACKET_DATA, PACKET_FOOTER,
                                      PACKET_PROCESS, PACKET_RESEND, PACKET_TIMEOUT, PACKET_ERROR };
 
+  static const uint16_t PACKET_MAX_WAIT = 500, RX_TIMESLICE = 20, MAX_RETRIES = 0, VERSION_MAJOR = 0, VERSION_MINOR = 1, VERSION_PATCH = 0;
+
   struct Packet { // 10 byte protocol overhead, ascii with checksum and line number has a minimum of 7 increasing with line
 
     union Header {
-      static constexpr uint16_t HEADER_TOKEN = 0xB5AD;
+      static constexpr uint16_t header_token = 0xB5AD;
       struct [[gnu::packed]] {
         uint16_t token;       // packet start token
         uint8_t sync;         // stream sync, resend id and packet loss detection
@@ -239,7 +242,7 @@ public:
     Footer footer;
     uint32_t bytes_received;
     uint16_t checksum, header_checksum;
-    millis_t timeout;
+    TDelay<PACKET_MAX_WAIT> max_wait;
     char* buffer;
 
     void reset() {
@@ -248,7 +251,7 @@ public:
       bytes_received = 0;
       checksum = 0;
       header_checksum = 0;
-      timeout = millis() + PACKET_MAX_WAIT;
+      max_wait.prime();
       buffer = nullptr;
     }
   } packet{};
@@ -261,37 +264,37 @@ public:
 
   // fletchers 16 checksum
   uint32_t checksum(uint32_t cs, uint8_t value) {
-    uint16_t cs_low = (((cs & 0xFF) + value) % 255);
-    return ((((cs >> 8) + cs_low) % 255) << 8)  | cs_low;
+    const uint16_t cs_low = (((cs & 0xFF) + value) % 255);
+    return ((((cs >> 8) + cs_low) % 255) << 8) | cs_low;
   }
 
   // read the next byte from the data stream keeping track of
   // whether the stream times out from data starvation
   // takes the data variable by reference in order to return status
   bool stream_read(uint8_t& data) {
-    if (stream_state != StreamState::PACKET_WAIT && ELAPSED(millis(), packet.timeout)) {
+    if (stream_state != StreamState::PACKET_WAIT && packet.max_wait.elapsed()) {
       stream_state = StreamState::PACKET_TIMEOUT;
       return false;
     }
     if (!bs_serial_data_available(card.transfer_port_index)) return false;
     data = bs_read_serial(card.transfer_port_index);
-    packet.timeout = millis() + PACKET_MAX_WAIT;
+    packet.max_wait.prime();
     return true;
   }
 
   template<const size_t buffer_size>
   void receive(char (&buffer)[buffer_size]) {
     uint8_t data = 0;
-    millis_t transfer_window = millis() + RX_TIMESLICE;
+    const TDelay<RX_TIMESLICE> transfer_window;
 
-    #if ENABLED(SDSUPPORT)
+    #if HAS_MEDIA
       PORT_REDIRECT(SERIAL_PORTMASK(card.transfer_port_index));
     #endif
 
     #pragma GCC diagnostic push
     #pragma GCC diagnostic ignored "-Warray-bounds"
 
-    while (PENDING(millis(), transfer_window)) {
+    while (transfer_window.pending()) {
       switch (stream_state) {
          /**
           * Data stream packet handling
@@ -302,7 +305,7 @@ public:
         case StreamState::PACKET_WAIT:
           if (!stream_read(data)) { idle(); return; }  // no active packet so don't wait
           packet.header.data[1] = data;
-          if (packet.header.token == packet.header.HEADER_TOKEN) {
+          if (packet.header.token == packet.header.header_token) {
             packet.bytes_received = 2;
             stream_state = StreamState::PACKET_HEADER;
           }
@@ -325,7 +328,7 @@ public:
             if (packet.header.checksum == packet.header_checksum) {
               // The SYNC control packet is a special case in that it doesn't require the stream sync to be correct
               if (static_cast<Protocol>(packet.header.protocol()) == Protocol::CONTROL && static_cast<ProtocolControl>(packet.header.type()) == ProtocolControl::SYNC) {
-                  SERIAL_ECHOLNPAIR("ss", sync, ",", buffer_size, ",", VERSION_MAJOR, ".", VERSION_MINOR, ".", VERSION_PATCH);
+                  SERIAL_ECHOLN(F("ss"), sync, C(','), buffer_size, C(','), VERSION_MAJOR, C('.'), VERSION_MINOR, C('.'), VERSION_PATCH);
                   stream_state = StreamState::PACKET_RESET;
                   break;
               }
@@ -340,7 +343,7 @@ public:
                   stream_state = StreamState::PACKET_PROCESS;
               }
               else if (packet.header.sync == sync - 1) {           // ok response must have been lost
-                SERIAL_ECHOLNPAIR("ok", packet.header.sync);  // transmit valid packet received and drop the payload
+                SERIAL_ECHOLNPGM("ok", packet.header.sync);  // transmit valid packet received and drop the payload
                 stream_state = StreamState::PACKET_RESET;
               }
               else if (packet_retries) {
@@ -396,7 +399,7 @@ public:
           packet_retries = 0;
           bytes_received += packet.header.size;
 
-          SERIAL_ECHOLNPAIR("ok", packet.header.sync); // transmit valid packet received
+          SERIAL_ECHOLNPGM("ok", packet.header.sync); // transmit valid packet received
           dispatch();
           stream_state = StreamState::PACKET_RESET;
           break;
@@ -405,7 +408,7 @@ public:
             packet_retries++;
             stream_state = StreamState::PACKET_RESET;
             SERIAL_ECHO_MSG("Resend request ", packet_retries);
-            SERIAL_ECHOLNPAIR("rs", sync);
+            SERIAL_ECHOLNPGM("rs", sync);
           }
           else
             stream_state = StreamState::PACKET_ERROR;
@@ -415,7 +418,7 @@ public:
           stream_state = StreamState::PACKET_RESEND;
           break;
         case StreamState::PACKET_ERROR:
-          SERIAL_ECHOLNPAIR("fe", packet.header.sync);
+          SERIAL_ECHOLNPGM("fe", packet.header.sync);
           reset(); // reset everything, resync required
           stream_state = StreamState::PACKET_RESET;
           break;
@@ -449,7 +452,6 @@ public:
     SDFileTransferProtocol::idle();
   }
 
-  static const uint16_t PACKET_MAX_WAIT = 500, RX_TIMESLICE = 20, MAX_RETRIES = 0, VERSION_MAJOR = 0, VERSION_MINOR = 1, VERSION_PATCH = 0;
   uint8_t  packet_retries, sync;
   uint16_t buffer_next_index;
   uint32_t bytes_received;

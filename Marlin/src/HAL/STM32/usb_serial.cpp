@@ -2,6 +2,9 @@
  * Marlin 3D Printer Firmware
  * Copyright (c) 2020 MarlinFirmware [https://github.com/MarlinFirmware/Marlin]
  *
+ * Based on Sprinter and grbl.
+ * Copyright (c) 2011 Camiel Gubbels / Erik van der Zalm
+ *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
@@ -16,11 +19,27 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  */
-#if defined(ARDUINO_ARCH_STM32) && !defined(STM32GENERIC)
+
+#include "../platforms.h"
+
+#ifdef HAL_STM32
 
 #include "../../inc/MarlinConfigPre.h"
 
-#if ENABLED(EMERGENCY_PARSER) && USBD_USE_CDC
+#if ANY(USBD_USE_CDC, USBD_USE_CDC_MSC)
+
+  /**
+   * The STM32 core calls USBD_CDC_ClearBuffer() when its USB receive queue has no room
+   * for another packet. That arms the OUT endpoint with no buffer, so the packets that
+   * follow are thrown away, or written to address 0, in place of the host being held
+   * off until there is room. Linked with --wrap=USBD_CDC_ClearBuffer (stm32-common.ini)
+   * this is called in its place and leaves the endpoint as it is.
+   */
+  extern "C" uint8_t __wrap_USBD_CDC_ClearBuffer(void *) { return 0; }
+
+#endif
+
+#if ENABLED(EMERGENCY_PARSER) && ANY(USBD_USE_CDC, USBD_USE_CDC_MSC)
 
 #include "usb_serial.h"
 #include "../../feature/e_parser.h"
@@ -50,5 +69,5 @@ void USB_Hook_init() {
   USBD_CDC_fops.Receive = USBD_CDC_Receive_hook;
 }
 
-#endif // EMERGENCY_PARSER && USBD_USE_CDC
-#endif // ARDUINO_ARCH_STM32 && !STM32GENERIC
+#endif // EMERGENCY_PARSER && (USBD_USE_CDC || USBD_USE_CDC_MSC)
+#endif // HAL_STM32
